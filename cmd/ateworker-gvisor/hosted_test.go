@@ -20,15 +20,18 @@ import (
 	"context"
 	"fmt"
 	"io/fs"
+	"os"
 	"sync"
 	"testing"
 	"testing/synctest"
 
+	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
 
 	"go.ate.dev/substrate/cmd/ateworker-gvisor/internal/cgroupstats"
 	"go.ate.dev/substrate/internal/actorlock"
 	"go.ate.dev/substrate/internal/apierror"
+	"go.ate.dev/substrate/internal/ateworker/cgroup"
 	"go.ate.dev/substrate/internal/ateworker/memborrow"
 	"go.ate.dev/substrate/internal/resources"
 )
@@ -253,5 +256,175 @@ func TestCheckpointCacheLimitUnderOvercommit(t *testing.T) {
 	defer done()
 	if high != 0 || borrowed != 400<<20 {
 		t.Fatalf("checkpointCacheLimit() with ample pod memory = (%d, %d), want (0, %d)", high, borrowed, int64(400<<20))
+	}
+}
+
+func TestStartGuard(t *testing.T) {
+	const mib = 1 << 20
+	var limit, used int64 = 2000 * mib, 800 * mib
+	a := &hostedActor{memoryBytes: 256 * mib}
+	b := &hostedActor{memoryBytes: 512 * mib}
+	s := &AteWorkerService{throttleMemory: true, actors: map[string]*hostedActor{"a": a, "b": b}}
+	s.borrow = &memborrow.Ledger{Unbooked: s.unbookedMemory, PodMemory: func() (int64, int64, error) { return limit, used, nil }}
+	start := func(h *hostedActor, n int64, ok bool) func() {
+		t.Helper()
+		release, err := s.reserveStart(h, n)
+		if ok && err != nil || !ok && apierror.Code(err) != codes.ResourceExhausted {
+			t.Fatalf("reserveStart(%d) = %v, want success %t", n, err, ok)
+		}
+		return release
+	}
+	// A second activation cannot spend what the first has not yet faulted in.
+	done := start(a, 768*mib, true)
+	start(b, 512*mib, false)
+	done()
+	done()
+	// A checkpoint also holds memory until the write completes.
+	_, borrowed, _, finish := s.borrow.CacheBudget(600*mib, 256*mib, checkpointWriteHeadroom)
+	start(b, 512*mib, false)
+	finish()
+	s.borrow.Return(borrowed)
+	start(b, 512*mib, true)()
+	used = 1550 * mib
+	start(b, 512*mib, false)
+	used = 800 * mib
+	start(b, 512*mib, true)()
+	limit = 0
+	start(a, 768*mib, false)
+	s.borrow.PodMemory = func() (int64, int64, error) { return 0, 0, fs.ErrPermission }
+	start(a, 768*mib, false)
+	delete(s.actors, "a")
+	start(b, 512*mib, true)()
+}
+
+func TestConcurrentStartGuard(t *testing.T) {
+	const mib = 1 << 20
+	s := &AteWorkerService{throttleMemory: true, actors: map[string]*hostedActor{}}
+	s.borrow = &memborrow.Ledger{Unbooked: s.unbookedMemory, PodMemory: func() (int64, int64, error) { return 4000 * mib, 1600 * mib, nil }}
+	for i := range 32 {
+		s.actors[fmt.Sprint(i)] = &hostedActor{memoryBytes: 64 * mib}
+	}
+	var wg sync.WaitGroup
+	releases := make(chan func(), 32)
+	for _, actor := range s.actors {
+		wg.Go(func() {
+			release, err := s.reserveStart(actor, 500*mib)
+			if err == nil {
+				releases <- release
+			} else if apierror.Code(err) != codes.ResourceExhausted {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	close(releases)
+	if len(releases) != 4 {
+		t.Errorf("accepted %d concurrent starts, want 4", len(releases))
+	}
+	for release := range releases {
+		release()
+	}
+}
+
+func TestOvercommitRequiresPressureMonitor(t *testing.T) {
+	a := &hostedActor{memoryBytes: 256 << 20}
+	s := &AteWorkerService{actors: map[string]*hostedActor{"a": a}}
+	s.borrow = &memborrow.Ledger{Unbooked: s.unbookedMemory, PodMemory: func() (int64, int64, error) { return 2 << 30, 128 << 20, nil }}
+	if _, err := s.reserveStart(a, 512<<20); apierror.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("unmonitored activation returned %v", err)
+	}
+}
+
+// Exercise admission against a real, isolated cgroup when explicitly requested.
+// Touch a bounded mapping and prove both rejection and recovery without an OOM.
+func TestStartGuardCgroup(t *testing.T) {
+	if os.Getenv("SUBSTRATE_TEST_MEMORY_GUARD") != "1" {
+		t.Skip("requires a dedicated container with a finite memory limit")
+	}
+	const mib = 1 << 20
+	limit, used, err := cgroup.PodMemory()
+	if err != nil || limit < 512*mib || limit > 8<<30 || used > limit/2 {
+		t.Fatalf("bad test cgroup limit=%d used=%d err=%v", limit, used, err)
+	}
+	s := &AteWorkerService{actors: map[string]*hostedActor{}, throttleMemory: cgroup.PSIEnabled(cgroup.Root)}
+	s.borrow = &memborrow.Ledger{Unbooked: s.unbookedMemory}
+	t.Logf("pressure monitor available=%t", s.throttleMemory)
+	reserve := s.reserveStart
+	if !s.throttleMemory {
+		// Verify the worker refuses overcommit, then exercise only the
+		// accounting layer on this kernel.
+		if _, err := s.reserveStart(&hostedActor{memoryBytes: limit / 16}, limit/8); apierror.Code(err) != codes.ResourceExhausted {
+			t.Fatal("missing PSI did not block admission")
+		}
+		t.Log("no PSI: worker refused overcommit, testing ledger directly")
+		reserve = func(_ *hostedActor, n int64) (func(), error) {
+			release, ok := s.borrow.ReserveStart(n, memoryReservedBytes, func() bool { return true })
+			if !ok {
+				return nil, apierror.ResourceExhausted("full")
+			}
+			return release, nil
+		}
+	}
+	a := &hostedActor{memoryBytes: limit / 16}
+	s.actors["a"] = a
+	ceiling := limit - used - max(memoryReservedBytes, limit/10) - 64*mib
+	done, err := reserve(a, ceiling)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done()
+	buf, err := unix.Mmap(-1, 0, 128*mib, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < len(buf); i += os.Getpagesize() {
+		buf[i] = 1
+	}
+	_, peak, err := cgroup.PodMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if release, err := reserve(a, ceiling); apierror.Code(err) != codes.ResourceExhausted {
+		if err == nil {
+			release()
+		}
+		t.Errorf("expected pressure rejection, got %v", err)
+	}
+	if err := unix.Munmap(buf); err != nil {
+		t.Fatal(err)
+	}
+	done, err = reserve(a, ceiling)
+	if err != nil {
+		t.Fatalf("did not recover after release: %v", err)
+	}
+	done()
+	t.Logf("limit=%d MiB baseline=%d MiB loaded=%d MiB recovery=ok", limit/mib, used/mib, peak/mib)
+	delete(s.actors, "a")
+	for _, n := range []int{10, 30, 50} {
+		s.actors = map[string]*hostedActor{}
+		for i := range n {
+			s.actors[fmt.Sprint(i)] = &hostedActor{memoryBytes: limit / 64}
+		}
+		var wg sync.WaitGroup
+		accepted := make(chan func(), n)
+		for _, actor := range s.actors {
+			wg.Go(func() {
+				release, err := reserve(actor, limit/24)
+				if err == nil {
+					accepted <- release
+				} else if apierror.Code(err) != codes.ResourceExhausted {
+					t.Error(err)
+				}
+			})
+		}
+		wg.Wait()
+		close(accepted)
+		t.Logf("parallel=%d accepted=%d rejected=%d", n, len(accepted), n-len(accepted))
+		if len(accepted) == 0 || len(accepted) > 21 || (n == 10 && len(accepted) != 10) {
+			t.Errorf("unexpected admission count %d", len(accepted))
+		}
+		for release := range accepted {
+			release()
+		}
 	}
 }

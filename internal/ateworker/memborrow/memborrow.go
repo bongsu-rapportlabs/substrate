@@ -23,6 +23,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"sync"
 
 	"go.ate.dev/substrate/internal/ateworker/cgroup"
@@ -42,7 +43,7 @@ type Ledger struct {
 
 	mu    sync.Mutex
 	bytes int64
-	// inFlight holds bytes reserved by active writes whose dirty pages have not
+	// inFlight holds bytes reserved by starts and writes whose pages have not
 	// yet appeared in PodMemory's unreclaimable count.
 	inFlight int64
 	// waiters is the number of Wait calls currently blocked on returned.
@@ -281,4 +282,30 @@ func (l *Ledger) Wait(ctx context.Context) error {
 			return fmt.Errorf("while waiting for snapshot writeback: %w", ctx.Err())
 		}
 	}
+}
+
+// ReserveStart holds a sandbox's full ceiling until its start or restore RPC
+// returns. Checkpoints and parallel starts share this ledger. Check guard under
+// the lock so a legacy start cannot race the first overcommitted placement.
+func (l *Ledger) ReserveStart(ceiling, minFree int64, guard func() bool) (func(), bool) {
+	if l == nil {
+		return noop, !guard()
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if guard() {
+		limit, used, err := l.podMemory()
+		if err != nil || limit <= 0 || used < 0 || used >= limit || ceiling <= 0 {
+			return noop, false
+		}
+		// Keep at least ten percent free for runtime growth while peers burst.
+		free := limit - used - max(minFree, limit/10)
+		if free < ceiling || l.inFlight > free-ceiling {
+			return noop, false
+		}
+	}
+	if ceiling > math.MaxInt64-l.inFlight {
+		return noop, false
+	}
+	return l.reserve(ceiling), true
 }

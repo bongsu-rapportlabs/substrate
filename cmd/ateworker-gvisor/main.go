@@ -766,6 +766,11 @@ func (s *AteWorkerService) RunWorkload(ctx context.Context, req *ateworkerpb.Run
 	if err := s.borrow.Wait(ctx); err != nil {
 		return nil, err
 	}
+	finishStart, err := s.reserveStart(hosted, req.GetResources().GetLimits().GetMemoryBytes())
+	if err != nil {
+		return nil, err
+	}
+	defer finishStart()
 	// Egress is activated before the sandbox starts, ingress is activated after
 	// the wakeup probe (see tunnel.Tunnel.ActivateEgress).
 	if err := s.tunnel.ActivateEgress(attribution, egress); err != nil {
@@ -1239,6 +1244,11 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 	if err := s.borrow.Wait(ctx); err != nil {
 		return nil, err
 	}
+	finishStart, err := s.reserveStart(hosted, req.GetResources().GetLimits().GetMemoryBytes())
+	if err != nil {
+		return nil, err
+	}
+	defer finishStart()
 	err = s.tunnel.ActivateEgress(attribution, egress)
 	timing.activate = lap(&tLast)
 	if err != nil {

@@ -58,6 +58,8 @@ type hostedActor struct {
 	sandbox *sandboxProcess
 	// memoryBytes is what the actor books on the worker.
 	memoryBytes int64
+	// overcommitted is guarded by actorsMu.
+	overcommitted bool
 	// memory kills the sandbox once it is stuck at its memory.high.
 	memory cgroup.MemoryGuard
 }

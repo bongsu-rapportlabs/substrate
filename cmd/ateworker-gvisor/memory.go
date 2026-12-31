@@ -17,6 +17,7 @@
 package main
 
 import (
+	"go.ate.dev/substrate/internal/apierror"
 	"go.ate.dev/substrate/internal/ateworker/cgroup"
 	"go.ate.dev/substrate/internal/ocispec"
 )
@@ -88,4 +89,31 @@ func (s *AteWorkerService) checkpointFlush(cacheHigh, borrowed int64) func() (bo
 		return nil
 	}
 	return s.borrow.Tight
+}
+
+// reserveStart also checks actors with limits only when another actor on the
+// same worker can grow past its booking. Never evict a running actor here.
+func (s *AteWorkerService) reserveStart(h *hostedActor, ceiling int64) (func(), error) {
+	if ceiling > h.memoryBytes {
+		if !s.throttleMemory {
+			return nil, apierror.ResourceExhausted("memory overcommit requires pressure monitoring")
+		}
+		s.actorsMu.Lock()
+		h.overcommitted = true
+		s.actorsMu.Unlock()
+	}
+	release, ok := s.borrow.ReserveStart(ceiling, memoryReservedBytes, func() bool {
+		s.actorsMu.RLock()
+		defer s.actorsMu.RUnlock()
+		for _, a := range s.actors {
+			if a.overcommitted {
+				return true
+			}
+		}
+		return false
+	})
+	if !ok {
+		return nil, apierror.ResourceExhausted("worker has insufficient memory headroom for activation")
+	}
+	return release, nil
 }
